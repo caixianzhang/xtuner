@@ -227,6 +227,8 @@ class Safin2Mixer(nn.Module):
         self.query_conv = config.safin_query_conv and not self.full_source
         self.direct_controls = config.safin_direct_controls
         self.backend = config.safin_backend
+        self._packed_c1024: bool = False
+        self._p11_cute: bool = False
 
         d, h, m, dk, dv = hidden_size, self.heads, self.slots, self.dk, self.dv
         self.widths = (dk, dk, dv, m)
@@ -373,6 +375,29 @@ class Safin2Mixer(nn.Module):
 
         if use_cuda_kernel:
             if self.formal_tayra_active and anchor_query is not None:
+                if (
+                    self._packed_c1024
+                    and cu_seqlens is not None
+                    and q.shape[0] == 1
+                    and self.tayra_chunk_size >= 64
+                    and self.tayra_chunk_size % 64 == 0
+                ):
+                    from .packed_c1024 import packed_c1024_formal_tayra_read
+
+                    return packed_c1024_formal_tayra_read(
+                        inputs,
+                        anchor_query,
+                        route_query,
+                        cu_seqlens=cu_seqlens,
+                        cu_seqlens_cpu=cu_seqlens_cpu,
+                        chunk_size=self.tayra_chunk_size,
+                        backend=self.backend,
+                        read_history=self.text_reads_history,
+                        branch_norm_eps=self.eps if self.branch_norm else None,
+                        history_content_query=history_content_query,
+                        use_p11_cute=self._p11_cute,
+                    )
+
                 from loglinear.safin2.formal_tayra import formal_tayra_read
 
                 kwargs: dict[str, Any] = {

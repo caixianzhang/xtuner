@@ -29,6 +29,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--compile-hc", action="store_true")
     p.add_argument("--compile-mixer", action="store_true")
     p.add_argument("--loglinear-fast", action="store_true")
+    p.add_argument("--packed-c1024", action="store_true")
     p.add_argument("--safin2-opt", action="store_true")
     p.add_argument("--replay-layers", type=int, default=0)
     p.add_argument("--p01-cute", action="store_true")
@@ -142,6 +143,7 @@ def main() -> None:
             compile_hc=args.compile_hc,
             compile_mixer=args.compile_mixer,
             loglinear_fast=args.loglinear_fast,
+            packed_c1024=args.packed_c1024,
         ),
     )
     model_cfg.safin2_attn.safin_tayra_layers = tayra_layers
@@ -286,7 +288,13 @@ def main() -> None:
         med_tgs = tokens_per_step / med_dt
         alloc_gib = torch.cuda.max_memory_allocated(device) / (1024**3)
         res_gib = torch.cuda.max_memory_reserved(device) / (1024**3)
-        from xtuner.v1.model.moe.safin2.opt_bridge import get_loglinear_fast_calls, get_p01_cute_calls
+        from xtuner.v1.model.moe.safin2.opt_bridge import (
+            get_loglinear_fast_calls,
+            get_p01_cute_calls,
+            get_p11_u240_calls,
+            get_p11_u245_calls,
+            get_packed_c1024_calls,
+        )
 
         print(
             f"[SUMMARY tag={args.tag}] measured_steps={len(measured)} (warmup={w}), "
@@ -294,7 +302,9 @@ def main() -> None:
             f"mean_tgs={mean_tgs:.1f}, med_tgs={med_tgs:.1f}, "
             f"alloc_peak={alloc_gib:.2f}GiB, res_peak={res_gib:.2f}GiB, "
             f"loss_first={step_losses[0]:.6f}, loss_last={step_losses[-1]:.6f}, "
-            f"loglinear_fast_calls={get_loglinear_fast_calls()}, p01_cute_calls={get_p01_cute_calls()}",
+            f"loglinear_fast_calls={get_loglinear_fast_calls()}, p01_cute_calls={get_p01_cute_calls()}, "
+            f"packed_c1024_calls={get_packed_c1024_calls()}, p11_u245_calls={get_p11_u245_calls()}, "
+            f"p11_u240_calls={get_p11_u240_calls()}",
             flush=True,
         )
         print("EP8_E2E_SMOKE_PASS", flush=True)

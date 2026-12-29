@@ -59,6 +59,7 @@ class Safin2OptConfig(BaseModel):
     compile_hc: bool = False
     compile_mixer: bool = False
     loglinear_fast: bool = False
+    packed_c1024: bool = False
     bench16_workspace: str = (
         "/mnt/shared-storage-user/llmit1/user/zhangcaixian/my_xtunner-v1/"
         "experiments/safin2_35b_a3b/bench16_workspace"

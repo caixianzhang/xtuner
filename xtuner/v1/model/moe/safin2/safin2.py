@@ -77,7 +77,13 @@ class Safin2MoE(MoE):
             self.norm = nn.Identity()  # type: ignore[assignment]
         else:
             self.hyper_connection_mixer = None
-        if config.safin2_opt.loglinear_fast or config.safin2_opt.p01_cute:
+        if config.safin2_opt.packed_c1024 or config.safin2_opt.p11_cute:
+            for layer in self.layers.values():
+                attn = getattr(layer, "self_attn", None)
+                if attn is not None:
+                    attn._packed_c1024 = config.safin2_opt.packed_c1024
+                    attn._p11_cute = config.safin2_opt.p11_cute
+        if config.safin2_opt.loglinear_fast or config.safin2_opt.p01_cute or config.safin2_opt.p11_cute:
             install_loglinear_opt(config.safin2_opt)
 
     @override

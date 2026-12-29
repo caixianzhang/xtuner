@@ -48,6 +48,7 @@ def _restore_env(saved: dict[str, str | None]) -> None:
 
 _ORIG_FUSED_SNAPSHOTS = None
 _ORIG_DHU_JOINT = None
+_ORIG_STAGED_READ = None
 _LOGLINEAR_FAST_CALLS = 0
 _P01_CUTE_CALLS = 0
 
@@ -63,8 +64,8 @@ def install_loglinear_opt(opt_cfg: Safin2OptConfig | None) -> bool:
       to dispatch qualified BF16 ``M=256, D in (128, 256)`` reverse scans to XTuner's
       head-generalized PR #8 P0-1 CuTe kernel (``ops_cute.p0_1_k_scan.candidate_k_reverse_scan``).
     """
-    global _ORIG_FUSED_SNAPSHOTS, _ORIG_DHU_JOINT
-    if opt_cfg is None or not (opt_cfg.loglinear_fast or opt_cfg.p01_cute):
+    global _ORIG_FUSED_SNAPSHOTS, _ORIG_DHU_JOINT, _ORIG_STAGED_READ
+    if opt_cfg is None or not (opt_cfg.loglinear_fast or opt_cfg.p01_cute or opt_cfg.p11_cute):
         return False
 
     try:
@@ -72,20 +73,21 @@ def install_loglinear_opt(opt_cfg: Safin2OptConfig | None) -> bool:
     except ImportError:
         return False
 
-    if _ORIG_FUSED_SNAPSHOTS is None:
-        _ORIG_FUSED_SNAPSHOTS = fs_mod.fused_snapshots
+    if opt_cfg.loglinear_fast or opt_cfg.p01_cute:
+        if _ORIG_FUSED_SNAPSHOTS is None:
+            _ORIG_FUSED_SNAPSHOTS = fs_mod.fused_snapshots
 
-    orig_fn = _ORIG_FUSED_SNAPSHOTS
+        orig_fn = _ORIG_FUSED_SNAPSHOTS
 
-    def _fast_fused_snapshots(*inputs, **kwargs):
-        global _LOGLINEAR_FAST_CALLS
-        kwargs.setdefault("compact_gradients", True)
-        kwargs.setdefault("key_adjoint_backend", "prepared64")
-        kwargs.setdefault("optimized_core", True)
-        _LOGLINEAR_FAST_CALLS += 1
-        return orig_fn(*inputs, **kwargs)
+        def _fast_fused_snapshots(*inputs, **kwargs):
+            global _LOGLINEAR_FAST_CALLS
+            kwargs.setdefault("compact_gradients", True)
+            kwargs.setdefault("key_adjoint_backend", "prepared64")
+            kwargs.setdefault("optimized_core", True)
+            _LOGLINEAR_FAST_CALLS += 1
+            return orig_fn(*inputs, **kwargs)
 
-    fs_mod.fused_snapshots = _fast_fused_snapshots
+        fs_mod.fused_snapshots = _fast_fused_snapshots
 
     if opt_cfg.p01_cute:
         import torch
@@ -181,6 +183,52 @@ def install_loglinear_opt(opt_cfg: Safin2OptConfig | None) -> bool:
 
         dhu_joint_mod.chunk_oja_bwd_dhu_joint = _p01_cute_dhu_joint
 
+    if opt_cfg.p11_cute and not opt_cfg.packed_c1024:
+        import loglinear.gsa2_tayra.staged_reader_dynamic as srd_mod
+        from .packed_c1024 import staged_history_read_p11
+
+        if _ORIG_STAGED_READ is None:
+            _ORIG_STAGED_READ = srd_mod.staged_history_read
+
+        def _p11_staged_read(
+            q,
+            states_k,
+            states_v,
+            weights,
+            *,
+            scale,
+            chunk_size,
+            absolute_start=0,
+            query_group_size=256,
+            reader_backend="original",
+        ):
+            if reader_backend != "original" or not q.is_cuda:
+                return _ORIG_STAGED_READ(
+                    q,
+                    states_k,
+                    states_v,
+                    weights,
+                    scale=scale,
+                    chunk_size=chunk_size,
+                    absolute_start=absolute_start,
+                    query_group_size=query_group_size,
+                    reader_backend=reader_backend,
+                )
+            q_group = chunk_size if (chunk_size <= 1024 and q.shape[1] > 256) else query_group_size
+            return staged_history_read_p11(
+                q,
+                states_k,
+                states_v,
+                weights,
+                scale=scale,
+                chunk_size=chunk_size,
+                absolute_start=absolute_start,
+                query_group_size=q_group,
+                use_p11_cute=True,
+            )
+
+        srd_mod.staged_history_read = _p11_staged_read
+
     return True
 
 
@@ -190,6 +238,24 @@ def get_loglinear_fast_calls() -> int:
 
 def get_p01_cute_calls() -> int:
     return _P01_CUTE_CALLS
+
+
+def get_packed_c1024_calls() -> int:
+    from .packed_c1024 import get_packed_c1024_calls as _fn
+
+    return _fn()
+
+
+def get_p11_u245_calls() -> int:
+    from .packed_c1024 import get_p11_u245_calls as _fn
+
+    return _fn()
+
+
+def get_p11_u240_calls() -> int:
+    from .packed_c1024 import get_p11_u240_calls as _fn
+
+    return _fn()
 
 
 @contextlib.contextmanager
