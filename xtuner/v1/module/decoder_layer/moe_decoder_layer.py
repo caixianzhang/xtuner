@@ -1,3 +1,4 @@
+import os
 from functools import partial
 from typing import Callable, Literal, Protocol, TypeAlias, TypedDict, cast
 
@@ -474,6 +475,12 @@ class MoEDecoderLayer(nn.Module):
 
         origin_shape = hidden_states.shape
 
+        overlap_shared = (
+            self.n_shared_experts > 0
+            and os.environ.get("XTUNER_MOE_SHARED_EXPERT_OVERLAP", "0") == "1"
+            and self.dispatcher.__class__.__name__ == "DeepEPDispatcher"
+        )
+
         # reshape hidden_states to (batch_size * seq_len, hidden_size)
         # ProberList.before_dispatch(
         #     self.layer_idx, hidden_states, router_results["topk_ids"], router_results["topk_weights"]
@@ -482,15 +489,21 @@ class MoEDecoderLayer(nn.Module):
             hidden_states=hidden_states.view(-1, hidden_states.shape[-1]),
             topk_ids=router_results["topk_ids"],
             topk_weights=router_results["topk_weights"],
+            async_op=overlap_shared,
         )
         dispatched = self.dispatcher.dispatch(
             pre_dispatched=pre_dispatched,
             topk_weights=router_results["topk_weights"],
+            async_op=overlap_shared,
             decoding=False,
         )  # type: ignore[call-overload]
+        shared_experts_out = (
+            self._shared_experts_forward(hidden_states=hidden_states) if overlap_shared else None
+        )
         post_dispatched = self.dispatcher.dispatch_postprocess(
             pre_dispatched=pre_dispatched,
             dispatched=dispatched,
+            async_op=overlap_shared,
         )
         if self.recv_tokens_hook is not None:
             self.recv_tokens_hook(post_dispatched["hidden_states"].shape[0])
@@ -547,9 +560,9 @@ class MoEDecoderLayer(nn.Module):
 
         # ProberList.after_combine(self.layer_idx, combined_hidden_states)
 
-        if self.n_shared_experts > 0:
+        if self.n_shared_experts > 0 and not overlap_shared:
             shared_experts_out = self._shared_experts_forward(hidden_states=hidden_states)
-        else:
+        elif not overlap_shared:
             shared_experts_out = None
 
         hidden_states = self._post_moe_forward(

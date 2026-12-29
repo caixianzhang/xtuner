@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import os
 from functools import lru_cache
 
 # Copyright (c) OpenMMLab. All rights reserved.
@@ -18,10 +19,26 @@ logger = get_logger()
 _buffer: Optional[Buffer] = None
 
 _low_latency_buffer: Optional[Buffer] = None
-# Set the number of SMs to use
+# Set the number of SMs to use (opt-in override via XTUNER_DEEPEP_NUM_SMS, default 20)
 # NOTES: this is a static variable
-# Buffer.set_num_sms(24)
-Buffer.set_num_sms(20)
+_DEEPEP_NUM_SMS = int(os.environ.get("XTUNER_DEEPEP_NUM_SMS", "20"))
+_DEEPEP_NUM_QPS_PER_RANK_RAW = os.environ.get("XTUNER_DEEPEP_NUM_QPS_PER_RANK", "").strip()
+_DEEPEP_NUM_QPS_PER_RANK: Optional[int] = (
+    int(_DEEPEP_NUM_QPS_PER_RANK_RAW) if _DEEPEP_NUM_QPS_PER_RANK_RAW and int(_DEEPEP_NUM_QPS_PER_RANK_RAW) > 0 else None
+)
+Buffer.set_num_sms(_DEEPEP_NUM_SMS)
+
+
+def _create_normal_buffer(group: dist.ProcessGroup, num_nvl_bytes: int, num_rdma_bytes: int) -> Buffer:
+    kwargs: Dict[str, int] = {}
+    if _DEEPEP_NUM_QPS_PER_RANK is not None:
+        kwargs["num_qps_per_rank"] = _DEEPEP_NUM_QPS_PER_RANK
+    if dist.get_rank() % 8 == 0:
+        logger.info(
+            f"[DeepEP] creating Buffer(num_sms={_DEEPEP_NUM_SMS}, num_nvl_bytes={num_nvl_bytes}, "
+            f"num_rdma_bytes={num_rdma_bytes}, num_qps_per_rank={_DEEPEP_NUM_QPS_PER_RANK})"
+        )
+    return Buffer(group, num_nvl_bytes, num_rdma_bytes, **kwargs)
 
 
 # You may call this function at the framework initialization
@@ -53,7 +70,7 @@ def get_deepep_buffer(group: dist.ProcessGroup, hidden_bytes: int) -> Buffer:
             or _buffer.num_nvl_bytes < num_nvl_bytes
             or _buffer.num_rdma_bytes < num_rdma_bytes
         ):
-            _buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes)
+            _buffer = _create_normal_buffer(group, num_nvl_bytes, num_rdma_bytes)
 
     return _buffer
 
@@ -83,9 +100,11 @@ def get_low_latency_buffer(
 
     # Allocate a buffer if not existed or not enough buffer size
     if _buffer is None:
-        # NOTES: for best performance, the QP number **must** be equal to the number of the local experts
+        # NOTES: internode.cu requires num_rc_per_pe == num_channels or >= num_sms
         assert num_experts % group.size() == 0
-        num_qps_per_rank = max(num_experts // group.size(), Buffer.num_sms // 2)
+        num_qps_per_rank = max(num_experts // group.size(), Buffer.num_sms)
+        if _DEEPEP_NUM_QPS_PER_RANK is not None:
+            num_qps_per_rank = max(num_qps_per_rank, _DEEPEP_NUM_QPS_PER_RANK)
         _buffer = Buffer(
             group,
             num_nvl_bytes,
@@ -148,7 +167,7 @@ def get_buffer(group: dist.ProcessGroup, hidden_bytes: int) -> Buffer:
         or _buffer.num_nvl_bytes < num_nvl_bytes
         or _buffer.num_rdma_bytes < num_rdma_bytes
     ):
-        _buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes)
+        _buffer = _create_normal_buffer(group, num_nvl_bytes, num_rdma_bytes)
     return _buffer
 
 
