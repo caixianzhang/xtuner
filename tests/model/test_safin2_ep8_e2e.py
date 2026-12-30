@@ -21,6 +21,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--seq-len", type=int, default=8192)
     p.add_argument("--doc-len", type=int, default=2048)
+    p.add_argument(
+        "--bench16-pack",
+        type=str,
+        default="none",
+        choices=["none", "256k_short_mix", "256k_long_mix", "256k_mixed_8pack"],
+        help="Use exact bench16 256k variable-length pack distributions sliced per rank",
+    )
+    p.add_argument(
+        "--bench16-data-json",
+        type=str,
+        default=(
+            "/mnt/shared-storage-user/llmit1/user/zhangcaixian/my_xtunner-v1/"
+            "experiments/safin2_35b_a3b/bench16_master_b70d6d6/bench16/data.json"
+        ),
+    )
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--fsdp-no-sync", action="store_true", help="Skip FSDP2 gradient sync on non-final grad-accum microbatches")
     p.add_argument("--layers", type=int, default=40)
@@ -183,11 +198,63 @@ def main() -> None:
     ce_loss_cfg = CELossConfig(mode="chunk")
 
     device = torch.device("cuda", local_rank)
-    assert args.seq_len % args.doc_len == 0
-    num_docs = args.seq_len // args.doc_len
-    cu_cpu = torch.arange(0, args.seq_len + 1, args.doc_len, dtype=torch.int32)
-    cu = cu_cpu.to(device)
-    pos_ids = torch.arange(args.doc_len, device=device).repeat(num_docs).unsqueeze(0)
+
+    bench16_pack_slices: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
+    if args.bench16_pack != "none":
+        import json
+
+        pack_lists = {
+            "256k_long_mix": ["256k_long:106026", "256k_long:106043", "256k_long:106046", "256k_long:106047"],
+            "256k_short_mix": ["256k_short:395938", "256k_short:395939", "256k_short:395952", "256k_short:395960"],
+            "256k_mixed_8pack": [
+                "256k_long:106026",
+                "256k_short:395938",
+                "256k_long:106043",
+                "256k_short:395939",
+                "256k_long:106046",
+                "256k_short:395952",
+                "256k_long:106047",
+                "256k_short:395960",
+            ],
+        }
+        with open(args.bench16_data_json) as f:
+            b16_cases = json.load(f)["cases"]
+        # Partition each 262144-token pack into world_size contiguous slices of seq_len
+        for pid in pack_lists[args.bench16_pack]:
+            entry = b16_cases[pid]
+            ns = entry.get("ns") or entry.get("lengths") or entry.get("docs") or entry["doc_lengths"]
+            r_start = rank * args.seq_len
+            r_end = r_start + args.seq_len
+            pos = 0
+            local_lens: list[int] = []
+            for dlen in ns:
+                d_start, d_end = pos, pos + dlen
+                pos = d_end
+                ov_s = max(d_start, r_start)
+                ov_e = min(d_end, r_end)
+                if ov_e > ov_s:
+                    local_lens.append(ov_e - ov_s)
+            assert sum(local_lens) == args.seq_len, f"Slice mismatch for {pid} rank {rank}: {sum(local_lens)}"
+            cu_vals = [0]
+            for ln in local_lens:
+                cu_vals.append(cu_vals[-1] + ln)
+            c_cpu = torch.tensor(cu_vals, dtype=torch.int32)
+            c_gpu = c_cpu.to(device)
+            p_ids = torch.cat([torch.arange(ln, device=device) for ln in local_lens]).unsqueeze(0)
+            bench16_pack_slices.append((c_cpu, c_gpu, p_ids, max(local_lens)))
+        if rank == 0:
+            print(
+                f"[BENCH16_PACK] mode={args.bench16_pack}, packs={len(bench16_pack_slices)}, "
+                f"rank0_docs={[len(x[0]) - 1 for x in bench16_pack_slices]}, "
+                f"rank0_max_doc={[x[3] for x in bench16_pack_slices]}",
+                flush=True,
+            )
+    else:
+        assert args.seq_len % args.doc_len == 0
+        num_docs = args.seq_len // args.doc_len
+        cu_cpu = torch.arange(0, args.seq_len + 1, args.doc_len, dtype=torch.int32)
+        cu = cu_cpu.to(device)
+        pos_ids = torch.arange(args.doc_len, device=device).repeat(num_docs).unsqueeze(0)
 
     torch.cuda.reset_peak_memory_stats(device)
     step_times: list[float] = []
@@ -219,14 +286,21 @@ def main() -> None:
                 input_ids = torch.randint(0, model_cfg.vocab_size, (1, args.seq_len), dtype=torch.long, device=device)
                 labels = input_ids.clone()
 
+                if bench16_pack_slices:
+                    s_cu_cpu, s_cu, s_pos_ids, s_max_len = bench16_pack_slices[
+                        (step * args.grad_accum + mb) % len(bench16_pack_slices)
+                    ]
+                else:
+                    s_cu_cpu, s_cu, s_pos_ids, s_max_len = cu_cpu, cu, pos_ids, args.doc_len
+
                 seq_ctx = SequenceContext(
                     input_ids=input_ids,
-                    position_ids=pos_ids,
-                    cu_seq_lens_q=cu,
-                    cu_seq_lens_k=cu,
-                    cu_seq_lens_q_cpu=cu_cpu,
-                    max_length_q=args.doc_len,
-                    max_length_k=args.doc_len,
+                    position_ids=s_pos_ids,
+                    cu_seq_lens_q=s_cu,
+                    cu_seq_lens_k=s_cu,
+                    cu_seq_lens_q_cpu=s_cu_cpu,
+                    max_length_q=s_max_len,
+                    max_length_k=s_max_len,
                     num_padding=0,
                 )
                 lm_loss_ctx = ce_loss_cfg.build(data={"shifted_labels": labels}, sp_mesh=None)

@@ -671,8 +671,9 @@ def packed_c1024_formal_tayra_read(
     bkp, bvp, ckp, cvp = (x.to(qp.dtype).contiguous() for x in (bkp, bvp, ckp, cvp))
 
     # Only capture replay intermediates during grad-enabled passes (e.g. checkpoint replay),
-    # never during no-grad outer forward passes.
-    do_capture = bool(capture_recompute and torch.is_grad_enabled())
+    # never during no-grad outer forward passes. Can be disabled via env for low recompute_ratio.
+    env_cap = os.environ.get("XTUNER_SAFIN2_PACKED_CAPTURE_RECOMPUTE", "1") != "0"
+    do_capture = bool(capture_recompute and env_cap and torch.is_grad_enabled())
     dhu_backend = os.environ.get("XTUNER_SAFIN2_PACKED_DHU_BACKEND", "original")
 
     cu = meta.cu_seqlens
