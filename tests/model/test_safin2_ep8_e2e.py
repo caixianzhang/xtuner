@@ -29,6 +29,13 @@ def parse_args() -> argparse.Namespace:
         help="Use exact bench16 256k variable-length pack distributions sliced per rank",
     )
     p.add_argument(
+        "--bench16-balance",
+        type=str,
+        default="none",
+        choices=["none", "intra_pack", "cross_pack"],
+        help="Safin2 cross-rank load balancing mode for --bench16-pack (default: none = contiguous slicing)",
+    )
+    p.add_argument(
         "--bench16-data-json",
         type=str,
         default=(
@@ -219,22 +226,34 @@ def main() -> None:
         }
         with open(args.bench16_data_json) as f:
             b16_cases = json.load(f)["cases"]
-        # Partition each 262144-token pack into world_size contiguous slices of seq_len
+
+        from xtuner.v1.model.moe.safin2.pack_balancer import (
+            balance_multi_pack_lengths,
+            balance_varlen_lengths,
+            slice_pack_contiguous,
+            summarize_balance,
+        )
+
+        raw_packs: list[list[int]] = []
         for pid in pack_lists[args.bench16_pack]:
             entry = b16_cases[pid]
             ns = entry.get("ns") or entry.get("lengths") or entry.get("docs") or entry["doc_lengths"]
-            r_start = rank * args.seq_len
-            r_end = r_start + args.seq_len
-            pos = 0
-            local_lens: list[int] = []
-            for dlen in ns:
-                d_start, d_end = pos, pos + dlen
-                pos = d_end
-                ov_s = max(d_start, r_start)
-                ov_e = min(d_end, r_end)
-                if ov_e > ov_s:
-                    local_lens.append(ov_e - ov_s)
-            assert sum(local_lens) == args.seq_len, f"Slice mismatch for {pid} rank {rank}: {sum(local_lens)}"
+            raw_packs.append([int(x) for x in ns])
+
+        if args.bench16_balance == "none":
+            step_rank_lens = [slice_pack_contiguous(ns, world_size, args.seq_len) for ns in raw_packs]
+        elif args.bench16_balance == "intra_pack":
+            step_rank_lens = [balance_varlen_lengths(ns, world_size, args.seq_len) for ns in raw_packs]
+        elif args.bench16_balance == "cross_pack":
+            step_rank_lens = balance_multi_pack_lengths(raw_packs, world_size, args.seq_len)
+        else:
+            raise ValueError(f"Unknown --bench16-balance: {args.bench16_balance}")
+
+        for step_idx, per_rank in enumerate(step_rank_lens):
+            local_lens = per_rank[rank]
+            assert sum(local_lens) == args.seq_len, (
+                f"Slice mismatch for step {step_idx} rank {rank}: {sum(local_lens)}"
+            )
             cu_vals = [0]
             for ln in local_lens:
                 cu_vals.append(cu_vals[-1] + ln)
@@ -243,10 +262,15 @@ def main() -> None:
             p_ids = torch.cat([torch.arange(ln, device=device) for ln in local_lens]).unsqueeze(0)
             bench16_pack_slices.append((c_cpu, c_gpu, p_ids, max(local_lens)))
         if rank == 0:
+            bal_summaries = [summarize_balance(per_rank) for per_rank in step_rank_lens]
+            hw_ratios = [round(s["hist_w_max_over_avg"], 2) for s in bal_summaries]
+            cost_ratios = [round(s["cost_max_over_avg"], 2) for s in bal_summaries]
+            zero_anc = [s["anc_zero_ranks"] for s in bal_summaries]
             print(
-                f"[BENCH16_PACK] mode={args.bench16_pack}, packs={len(bench16_pack_slices)}, "
-                f"rank0_docs={[len(x[0]) - 1 for x in bench16_pack_slices]}, "
-                f"rank0_max_doc={[x[3] for x in bench16_pack_slices]}",
+                f"[BENCH16_PACK] mode={args.bench16_pack}, balance={args.bench16_balance}, "
+                f"packs={len(bench16_pack_slices)}, rank0_docs={[len(x[0]) - 1 for x in bench16_pack_slices]}, "
+                f"rank0_max_doc={[x[3] for x in bench16_pack_slices]}, "
+                f"hw_max_over_avg={hw_ratios}, cost_max_over_avg={cost_ratios}, zero_anc_ranks={zero_anc}",
                 flush=True,
             )
     else:
