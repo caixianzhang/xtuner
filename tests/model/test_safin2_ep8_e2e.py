@@ -45,6 +45,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--compile-mixer", action="store_true")
     p.add_argument("--loglinear-fast", action="store_true")
     p.add_argument("--packed-c1024", action="store_true")
+    p.add_argument("--kv-replay-skip", action="store_true")
+    p.add_argument("--leaf-replay-skip", action="store_true")
+    p.add_argument("--kv-replay-compact", action="store_true", help="Cache compact K/V tape without intra intermediates")
     p.add_argument("--safin2-opt", action="store_true")
     p.add_argument("--replay-layers", type=int, default=0)
     p.add_argument("--p01-cute", action="store_true")
@@ -159,6 +162,9 @@ def main() -> None:
             compile_mixer=args.compile_mixer,
             loglinear_fast=args.loglinear_fast,
             packed_c1024=args.packed_c1024,
+            kv_replay_skip=args.kv_replay_skip,
+            leaf_replay_skip=args.leaf_replay_skip,
+            kv_replay_capture_intermediates=not args.kv_replay_compact,
         ),
     )
     model_cfg.safin2_attn.safin_tayra_layers = tayra_layers
@@ -363,6 +369,10 @@ def main() -> None:
         alloc_gib = torch.cuda.max_memory_allocated(device) / (1024**3)
         res_gib = torch.cuda.max_memory_reserved(device) / (1024**3)
         from xtuner.v1.model.moe.safin2.opt_bridge import (
+            get_kv_replay_skip_k_calls,
+            get_kv_replay_skip_v_calls,
+            get_leaf_replay_skip_calls,
+            get_leaf_replay_skip_zpy_calls,
             get_loglinear_fast_calls,
             get_p01_cute_calls,
             get_p11_u240_calls,
@@ -378,7 +388,9 @@ def main() -> None:
             f"loss_first={step_losses[0]:.6f}, loss_last={step_losses[-1]:.6f}, "
             f"loglinear_fast_calls={get_loglinear_fast_calls()}, p01_cute_calls={get_p01_cute_calls()}, "
             f"packed_c1024_calls={get_packed_c1024_calls()}, p11_u245_calls={get_p11_u245_calls()}, "
-            f"p11_u240_calls={get_p11_u240_calls()}",
+            f"p11_u240_calls={get_p11_u240_calls()}, "
+            f"kv_skip=(k={get_kv_replay_skip_k_calls()}, v={get_kv_replay_skip_v_calls()}), "
+            f"leaf_skip=(total={get_leaf_replay_skip_calls()}, zpy={get_leaf_replay_skip_zpy_calls()})",
             flush=True,
         )
         print("EP8_E2E_SMOKE_PASS", flush=True)

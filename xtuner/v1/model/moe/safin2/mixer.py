@@ -229,6 +229,10 @@ class Safin2Mixer(nn.Module):
         self.backend = config.safin_backend
         self._packed_c1024: bool = False
         self._p11_cute: bool = False
+        self._kv_replay_skip: bool = False
+        self._leaf_replay_skip: bool = False
+        self._kv_replay_capture_intermediates: bool = True
+        self._capture_recompute: bool | None = None
 
         d, h, m, dk, dv = hidden_size, self.heads, self.slots, self.dk, self.dv
         self.widths = (dk, dk, dv, m)
@@ -396,6 +400,10 @@ class Safin2Mixer(nn.Module):
                         branch_norm_eps=self.eps if self.branch_norm else None,
                         history_content_query=history_content_query,
                         use_p11_cute=self._p11_cute,
+                        capture_recompute=self._capture_recompute,
+                        kv_replay_skip=self._kv_replay_skip,
+                        leaf_replay_skip=self._leaf_replay_skip,
+                        kv_replay_capture_intermediates=self._kv_replay_capture_intermediates,
                     )
 
                 from loglinear.safin2.formal_tayra import formal_tayra_read

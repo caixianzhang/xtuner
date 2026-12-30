@@ -258,6 +258,30 @@ def get_p11_u240_calls() -> int:
     return _fn()
 
 
+def get_kv_replay_skip_k_calls() -> int:
+    from .packed_c1024 import get_kv_replay_skip_k_calls as _fn
+
+    return _fn()
+
+
+def get_kv_replay_skip_v_calls() -> int:
+    from .packed_c1024 import get_kv_replay_skip_v_calls as _fn
+
+    return _fn()
+
+
+def get_leaf_replay_skip_calls() -> int:
+    from .packed_c1024 import get_leaf_replay_skip_calls as _fn
+
+    return _fn()
+
+
+def get_leaf_replay_skip_zpy_calls() -> int:
+    from .packed_c1024 import get_leaf_replay_skip_zpy_calls as _fn
+
+    return _fn()
+
+
 @contextlib.contextmanager
 def safin2_opt_scope(opt_cfg: Safin2OptConfig | None) -> Iterator[None]:
     """Activate Safin2 replay-skip / Triton / PR #8 CuTe operator hooks within scope.

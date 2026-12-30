@@ -23,9 +23,39 @@ import torch
 import torch.nn.functional as F
 import triton
 
+from xtuner.v1.model.utils.checkpointing import _CURRENT_ACTIVATION_CHECKPOINT, is_checkpoint_replay
+
 _PACKED_C1024_CALLS = 0
 _P11_U245_CALLS = 0
 _P11_U240_CALLS = 0
+_KV_REPLAY_SKIP_K_CALLS = 0
+_KV_REPLAY_SKIP_V_CALLS = 0
+_LEAF_REPLAY_SKIP_CALLS = 0
+_LEAF_REPLAY_SKIP_ZPY_CALLS = 0
+
+
+def _K_SKIP_KEY() -> None:
+    pass
+
+
+def _V_SKIP_KEY() -> None:
+    pass
+
+
+def _LEAF_SKIP_KEY() -> None:
+    pass
+
+
+def _compact_tensor(t: torch.Tensor) -> torch.Tensor:
+    """Detach and clone sliced CUDA views (< 85% storage utilization) to avoid pinning parent buffers."""
+    t = t.detach()
+    if t.is_cuda:
+        logical_bytes = t.numel() * t.element_size()
+        storage_bytes = t.untyped_storage().nbytes()
+        if storage_bytes > 0 and logical_bytes * 100 < storage_bytes * 85:
+            return t.contiguous().clone()
+    return t
+
 
 # Lightweight per-cu_seqlens-object cache so all 40 layers share one PackedArchiveMetadata
 # per microbatch without D2H syncs or leaking tensors.
@@ -44,11 +74,33 @@ def get_p11_u240_calls() -> int:
     return _P11_U240_CALLS
 
 
+def get_kv_replay_skip_k_calls() -> int:
+    return _KV_REPLAY_SKIP_K_CALLS
+
+
+def get_kv_replay_skip_v_calls() -> int:
+    return _KV_REPLAY_SKIP_V_CALLS
+
+
+def get_leaf_replay_skip_calls() -> int:
+    return _LEAF_REPLAY_SKIP_CALLS
+
+
+def get_leaf_replay_skip_zpy_calls() -> int:
+    return _LEAF_REPLAY_SKIP_ZPY_CALLS
+
+
 def reset_packed_c1024_counters() -> None:
     global _PACKED_C1024_CALLS, _P11_U245_CALLS, _P11_U240_CALLS
+    global _KV_REPLAY_SKIP_K_CALLS, _KV_REPLAY_SKIP_V_CALLS
+    global _LEAF_REPLAY_SKIP_CALLS, _LEAF_REPLAY_SKIP_ZPY_CALLS
     _PACKED_C1024_CALLS = 0
     _P11_U245_CALLS = 0
     _P11_U240_CALLS = 0
+    _KV_REPLAY_SKIP_K_CALLS = 0
+    _KV_REPLAY_SKIP_V_CALLS = 0
+    _LEAF_REPLAY_SKIP_CALLS = 0
+    _LEAF_REPLAY_SKIP_ZPY_CALLS = 0
 
 
 def _get_packed_metadata(
@@ -112,11 +164,150 @@ def _can_use_u240(dst: torch.Tensor, left: torch.Tensor, right: torch.Tensor) ->
     )
 
 
+def _staged_read_p11_primal_capture(
+    q: torch.Tensor,
+    sk: torch.Tensor,
+    sv: torch.Tensor,
+    weights: torch.Tensor,
+    scale: float,
+    chunk: int,
+    start: int,
+    group_size: int,
+    use_p11_cute: bool,
+    frame: Any,
+) -> torch.Tensor:
+    """No-grad first pass for Tayra Leaf: computes output and caches compact tape on ``frame``."""
+    global _P11_U245_CALLS
+    from loglinear.gsa2_tayra import staged_reader_dynamic as srd
+
+    if use_p11_cute:
+        from .ops_cute.p1_1_u245_u240 import candidate_u245_accum
+
+        def state_bmm(a, b, low):
+            global _P11_U245_CALLS
+            if _can_use_u245(a, b, low):
+                _P11_U245_CALLS += 1
+                return candidate_u245_accum(a, b, low)
+            return srd._state_bmm(a, b, low)
+    else:
+        state_bmm = srd._state_bmm
+
+    batch, t, heads, dk = q.shape
+    count, m, dv = sk.shape[1], sk.shape[-1], sv.shape[-1]
+    bh = batch * heads
+    c_vis = min(count, (start + t - 1) // chunk)
+    qp = q.permute(0, 2, 1, 3).reshape(bh, t, dk).contiguous()
+    kp, kl = srd._split_state(sk[:, :c_vis].permute(0, 2, 1, 3, 4).reshape(bh, c_vis, dk, m), q.dtype)
+    vp, vl = srd._split_state(sv[:, :c_vis].permute(0, 2, 1, 3, 4).reshape(bh, c_vis, m, dv), q.dtype)
+    wp = weights[:, :, :, :c_vis].permute(0, 2, 3, 1).reshape(bh, c_vis, t).contiguous()
+    out = torch.zeros(bh, t, dv, device=q.device, dtype=q.dtype)
+
+    total_pair_rows = 0
+    for a in range(0, t, group_size):
+        z = min(a + group_size, t)
+        n = min(c_vis, (start + z - 1) // chunk)
+        if n:
+            total_pair_rows += bh * n * (z - a)
+    max_zpy_mb = int(os.environ.get("XTUNER_SAFIN2_LEAF_ZPY_MAX_MB", "256"))
+    save_zpy = (total_pair_rows * (m + m + dv) * q.element_size()) <= (max_zpy_mb * 1024 * 1024)
+    saved_zpy: list[torch.Tensor] = []
+
+    with torch.autocast(device_type="cuda", enabled=False):
+        for a in range(0, t, group_size):
+            z = min(a + group_size, t)
+            n = min(c_vis, (start + z - 1) // chunk)
+            if not n:
+                continue
+            qr, kr, vr, wr, klr, vlr = srd._group(qp, kp, vp, wp, kl, vl, a, z, n)
+            raw = state_bmm(qr, kr, klr)
+            logits = torch.empty_like(raw, dtype=qr.dtype)
+            p = torch.empty_like(logits)
+            srd._activate[(triton.cdiv(raw.numel(), 512),)](
+                raw,
+                logits,
+                p,
+                N=raw.numel(),
+                M=raw.shape[-1],
+                SCALE=scale,
+                R=z - a,
+                NC=n,
+                OFFSET=a,
+                START=start,
+                CHUNK=chunk,
+                BLOCK=512,
+            )
+            del raw
+            candidate = state_bmm(p, vr, vlr).to(q.dtype)
+            if save_zpy:
+                saved_zpy.extend((_compact_tensor(logits), _compact_tensor(p), _compact_tensor(candidate)))
+            srd._reduce_pairs[(triton.cdiv(bh * (z - a) * dv, 128),)](
+                candidate,
+                wr,
+                out,
+                N=bh * (z - a) * dv,
+                R=z - a,
+                WIDTH=dv,
+                T=t,
+                NC=n,
+                OFFSET=a,
+                START=start,
+                CHUNK=chunk,
+                FACTOR=1.0,
+                WEIGHTED=True,
+                BC=triton.next_power_of_2(n),
+                BLOCK=128,
+                num_warps=8,
+            )
+            del qr, kr, vr, wr, klr, vlr, logits, p, candidate
+
+    result = out.view(batch, heads, t, dv).permute(0, 2, 1, 3).contiguous()
+    meta = (q.shape, sk.shape, sv.shape, weights.shape, scale, chunk, start, group_size, q.dtype, q.device)
+    frame.save(_LEAF_SKIP_KEY, (_compact_tensor(result), tuple(saved_zpy) if save_zpy else None, meta))
+    return result
+
+
 class _StagedReadP11(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, sk, sv, weights, scale, chunk, start, group_size, use_p11_cute):
-        global _P11_U245_CALLS
+    def forward(ctx, q, sk, sv, weights, scale, chunk, start, group_size, use_p11_cute, replay_frame):
+        global _P11_U245_CALLS, _LEAF_REPLAY_SKIP_CALLS, _LEAF_REPLAY_SKIP_ZPY_CALLS
         from loglinear.gsa2_tayra import staged_reader_dynamic as srd
+
+        batch, t, heads, dk = q.shape
+        count, m, dv = sk.shape[1], sk.shape[-1], sv.shape[-1]
+        bh = batch * heads
+        c_vis = min(count, (start + t - 1) // chunk)
+        qp = q.permute(0, 2, 1, 3).reshape(bh, t, dk).contiguous()
+        kp, kl = srd._split_state(sk[:, :c_vis].permute(0, 2, 1, 3, 4).reshape(bh, c_vis, dk, m), q.dtype)
+        vp, vl = srd._split_state(sv[:, :c_vis].permute(0, 2, 1, 3, 4).reshape(bh, c_vis, m, dv), q.dtype)
+        wp = weights[:, :, :, :c_vis].permute(0, 2, 3, 1).reshape(bh, c_vis, t).contiguous()
+
+        if replay_frame is not None:
+            cached_out, saved_zpy, meta = replay_frame.replay(_LEAF_SKIP_KEY)
+            expected_meta = (
+                q.shape,
+                sk.shape,
+                sv.shape,
+                weights.shape,
+                scale,
+                chunk,
+                start,
+                group_size,
+                q.dtype,
+                q.device,
+            )
+            if meta != expected_meta:
+                raise RuntimeError(f"Tayra Leaf replay-skip metadata mismatch: {meta} vs {expected_meta}")
+            if saved_zpy is not None:
+                ctx.save_for_backward(qp, kp, vp, wp, kl, vl, *saved_zpy)
+                ctx.has_saved_zpy = True
+                _LEAF_REPLAY_SKIP_ZPY_CALLS += 1
+            else:
+                ctx.save_for_backward(qp, kp, vp, wp, kl, vl)
+                ctx.has_saved_zpy = False
+            ctx.shape = (batch, t, heads, dk, count, m, dv)
+            ctx.options = (scale, chunk, start, group_size, use_p11_cute)
+            _LEAF_REPLAY_SKIP_CALLS += 1
+            return cached_out
 
         if use_p11_cute:
             from .ops_cute.p1_1_u245_u240 import candidate_u245_accum
@@ -130,14 +321,6 @@ class _StagedReadP11(torch.autograd.Function):
         else:
             state_bmm = srd._state_bmm
 
-        batch, t, heads, dk = q.shape
-        count, m, dv = sk.shape[1], sk.shape[-1], sv.shape[-1]
-        bh = batch * heads
-        c_vis = min(count, (start + t - 1) // chunk)
-        qp = q.permute(0, 2, 1, 3).reshape(bh, t, dk).contiguous()
-        kp, kl = srd._split_state(sk[:, :c_vis].permute(0, 2, 1, 3, 4).reshape(bh, c_vis, dk, m), q.dtype)
-        vp, vl = srd._split_state(sv[:, :c_vis].permute(0, 2, 1, 3, 4).reshape(bh, c_vis, m, dv), q.dtype)
-        wp = weights[:, :, :, :c_vis].permute(0, 2, 3, 1).reshape(bh, c_vis, t).contiguous()
         out = torch.zeros(bh, t, dv, device=q.device, dtype=q.dtype)
 
         with torch.autocast(device_type="cuda", enabled=False):
@@ -187,6 +370,7 @@ class _StagedReadP11(torch.autograd.Function):
                 del qr, kr, vr, wr, klr, vlr, logits, p, candidate
 
         ctx.save_for_backward(qp, kp, vp, wp, kl, vl)
+        ctx.has_saved_zpy = False
         ctx.shape = (batch, t, heads, dk, count, m, dv)
         ctx.options = (scale, chunk, start, group_size, use_p11_cute)
         return out.view(batch, heads, t, dv).permute(0, 2, 1, 3).contiguous()
@@ -197,7 +381,9 @@ class _StagedReadP11(torch.autograd.Function):
         global _P11_U245_CALLS, _P11_U240_CALLS
         from loglinear.gsa2_tayra import staged_reader_dynamic as srd
 
-        q, k, v, w, kl, vl = ctx.saved_tensors
+        q, k, v, w, kl, vl = ctx.saved_tensors[:6]
+        saved_zpy = ctx.saved_tensors[6:] if ctx.has_saved_zpy else None
+        zpy_idx = 0
         batch, t, heads, dk, count, m, dv = ctx.shape
         scale, chunk, start, group_size, use_p11_cute = ctx.options
 
@@ -228,25 +414,31 @@ class _StagedReadP11(torch.autograd.Function):
                 if not n:
                     continue
                 qr, kr, vr, wr, klr, vlr = srd._group(q, k, v, w, kl, vl, a, z, n)
-                raw = state_bmm(qr, kr, klr)
-                logits = torch.empty_like(raw, dtype=qr.dtype)
-                p = torch.empty_like(logits)
-                srd._activate[(triton.cdiv(raw.numel(), 512),)](
-                    raw,
-                    logits,
-                    p,
-                    N=raw.numel(),
-                    M=raw.shape[-1],
-                    SCALE=scale,
-                    R=z - a,
-                    NC=n,
-                    OFFSET=a,
-                    START=start,
-                    CHUNK=chunk,
-                    BLOCK=512,
-                )
-                del raw
-                candidate = state_bmm(p, vr, vlr).to(q.dtype)
+                if saved_zpy is not None:
+                    logits = saved_zpy[zpy_idx]
+                    p = saved_zpy[zpy_idx + 1]
+                    candidate = saved_zpy[zpy_idx + 2]
+                    zpy_idx += 3
+                else:
+                    raw = state_bmm(qr, kr, klr)
+                    logits = torch.empty_like(raw, dtype=qr.dtype)
+                    p = torch.empty_like(logits)
+                    srd._activate[(triton.cdiv(raw.numel(), 512),)](
+                        raw,
+                        logits,
+                        p,
+                        N=raw.numel(),
+                        M=raw.shape[-1],
+                        SCALE=scale,
+                        R=z - a,
+                        NC=n,
+                        OFFSET=a,
+                        START=start,
+                        CHUNK=chunk,
+                        BLOCK=512,
+                    )
+                    del raw
+                    candidate = state_bmm(p, vr, vlr).to(q.dtype)
                 dy = torch.empty_like(candidate)
                 dor = dop[:, a:z].contiguous()
                 rows = bh * n * (z - a)
@@ -323,7 +515,7 @@ class _StagedReadP11(torch.autograd.Function):
         dsk = dkp.view(batch, heads, count, dk, m).permute(0, 2, 1, 3, 4).contiguous()
         dsv = dvp.view(batch, heads, count, m, dv).permute(0, 2, 1, 3, 4).contiguous()
         dw = dwp.view(batch, heads, count, t).permute(0, 3, 1, 2).contiguous()
-        return dq, dsk, dsv, dw, None, None, None, None, None
+        return dq, dsk, dsv, dw, None, None, None, None, None, None
 
 
 def staged_history_read_p11(
@@ -337,10 +529,40 @@ def staged_history_read_p11(
     absolute_start: int = 0,
     query_group_size: int = 1024,
     use_p11_cute: bool = True,
+    leaf_replay_skip: bool = False,
 ) -> torch.Tensor:
     """Safin2 v6 staged history reader (read_noscale => internal scale=1.0) with P1-1 CuTe U245/U240."""
     # Upstream Safin2 v6 staged_reader_dynamic unconditionally sets scale=1.0.
     eff_scale = 1.0
+    ckpt = _CURRENT_ACTIVATION_CHECKPOINT.get() if leaf_replay_skip else None
+    if ckpt is not None:
+        frame, is_replay = ckpt
+        if not is_replay and not torch.is_grad_enabled():
+            return _staged_read_p11_primal_capture(
+                q,
+                states_k,
+                states_v,
+                weights,
+                eff_scale,
+                chunk_size,
+                absolute_start,
+                query_group_size,
+                use_p11_cute,
+                frame,
+            )
+        if is_replay and torch.is_grad_enabled():
+            return _StagedReadP11.apply(
+                q,
+                states_k,
+                states_v,
+                weights,
+                eff_scale,
+                chunk_size,
+                absolute_start,
+                query_group_size,
+                use_p11_cute,
+                frame,
+            )
     return _StagedReadP11.apply(
         q,
         states_k,
@@ -351,12 +573,81 @@ def staged_history_read_p11(
         absolute_start,
         query_group_size,
         use_p11_cute,
+        None,
     )
 
 
 # ---------------------------------------------------------------------------
 # Part 2: Packed C=1024 K/V snapshot producer (v6 read_noscale + replay reuse)
 # ---------------------------------------------------------------------------
+
+
+def _packed_key_primal_capture(
+    q,
+    k,
+    w,
+    g,
+    b,
+    c,
+    cu,
+    idx,
+    begin,
+    ends,
+    terminal_rows,
+    terminal_docs,
+    capture_intermediates: bool,
+    dhu_backend: str,
+    frame: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """No-grad first pass for K scan: runs once and caches compact tape on ``frame``."""
+    from loglinear.gsa2._upstream.gated_oja_rule2.chunk_fwd import chunk_oja2_fwd
+    from loglinear.gsa2_tayra.packed_fused_snapshots import _bank
+
+    result = chunk_oja2_fwd(
+        q=q,
+        k=k,
+        v=w,
+        gv=g,
+        b=b,
+        c=c,
+        scale=1.0,
+        initial_state=None,
+        output_final_state=terminal_rows is not None,
+        return_intermediate_states=True,
+        cu_seqlens=cu,
+        chunk_indices=idx,
+        chunk_size=64,
+        return_key_intermediates=capture_intermediates,
+    )
+    gc, raw, inv, final, h = result[:5]
+    bank = _bank(h, begin, idx.shape[0], final, terminal_rows, terminal_docs)
+    out_k = raw if raw.dtype == q.dtype else raw.to(q.dtype)
+    if capture_intermediates:
+        wy_w, vg, k_new = result[5]
+        inter_k = (
+            _compact_tensor(wy_w),
+            _compact_tensor(vg),
+            _compact_tensor(h),
+            _compact_tensor(k_new),
+        )
+    else:
+        inter_k = None
+    raw_c = _compact_tensor(raw)
+    out_c = raw_c if out_k is raw else _compact_tensor(out_k)
+    frame.save(
+        _K_SKIP_KEY,
+        (
+            out_c,
+            _compact_tensor(bank),
+            _compact_tensor(gc),
+            _compact_tensor(inv),
+            raw_c,
+            inter_k,
+            capture_intermediates,
+            dhu_backend,
+        ),
+    )
+    return out_k, bank
 
 
 class _PackedKeyC1024(torch.autograd.Function):
@@ -377,7 +668,24 @@ class _PackedKeyC1024(torch.autograd.Function):
         terminal_docs,
         capture_recompute,
         dhu_backend,
+        replay_frame,
     ):
+        global _KV_REPLAY_SKIP_K_CALLS
+        if replay_frame is not None:
+            out_k, bank, gc, inv, raw, inter_k, cached_cap, cached_dhu = replay_frame.replay(_K_SKIP_KEY)
+            base = (q, k, w, gc, b, c, inv, raw, cu, idx, ends)
+            if cached_cap and inter_k is not None:
+                from loglinear.gsa2_tayra import key_recompute
+
+                key_recompute.save_key_intermediates(ctx, base, *inter_k)
+            else:
+                ctx.save_for_backward(*base)
+            ctx.capture_recompute = cached_cap
+            ctx.dhu_backend = cached_dhu
+            ctx.set_materialize_grads(False)
+            _KV_REPLAY_SKIP_K_CALLS += 1
+            return out_k, bank
+
         from loglinear.gsa2._upstream.gated_oja_rule2.chunk_fwd import chunk_oja2_fwd
         from loglinear.gsa2_tayra.packed_fused_snapshots import _bank
 
@@ -453,12 +761,78 @@ class _PackedKeyC1024(torch.autograd.Function):
             prepared_key=prepared_key,
         )
         set_reset_gate_vjps_(dg, db, None, cu)
-        return (dq.to(q), dk.to(k), dw.to(w), dg, db.to(b), dc.to(c), *([None] * 8))
+        return (dq.to(q), dk.to(k), dw.to(w), dg, db.to(b), dc.to(c), *([None] * 9))
+
+
+def _packed_value_primal_capture(
+    q,
+    k,
+    v,
+    g,
+    b,
+    c,
+    cu,
+    idx,
+    begin,
+    ends,
+    offsets,
+    capture_intermediates: bool,
+    frame: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """No-grad first pass for V scan: runs once and caches compact tape on ``frame``."""
+    from fla.ops.gdn2.chunk import chunk_gdn2_fwd_intra
+    from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
+    from fla.ops.utils import chunk_local_cumsum
+    from fla.ops.utils.constant import RCP_LN2
+    from loglinear.gsa2_tayra.packed_fused_snapshots import _packed_value_scan_compact
+
+    layout = dict(cu_seqlens=cu, chunk_indices=idx, chunk_size=64)
+    gc = chunk_local_cumsum(g, scale=RCP_LN2, **layout)
+    wy, u, qg, kg, aqk, inv = chunk_gdn2_fwd_intra(
+        q=q, k=k, v=v, gk=gc, b=b, wg=c, scale=1.0, disable_recompute=capture_intermediates, **layout
+    )
+    h, new_v, bank = _packed_value_scan_compact(kg, wy, u, gc, cu, offsets, ends, begin.numel())
+    out = chunk_gla_fwd_o_gk(q=q, v=new_v, g=gc, A=aqk, h=h, scale=1.0, use_exp2=True, **layout).to(q.dtype)
+    if capture_intermediates:
+        inter_v = (
+            _compact_tensor(wy),
+            _compact_tensor(qg),
+            _compact_tensor(kg),
+            _compact_tensor(new_v),
+            _compact_tensor(h),
+        )
+    else:
+        inter_v = None
+    frame.save(
+        _V_SKIP_KEY,
+        (
+            _compact_tensor(out),
+            _compact_tensor(bank),
+            _compact_tensor(gc),
+            _compact_tensor(aqk),
+            _compact_tensor(inv),
+            inter_v,
+            capture_intermediates,
+        ),
+    )
+    return out, bank
 
 
 class _PackedValueC1024(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, g, b, c, cu, idx, begin, ends, offsets, capture_recompute):
+    def forward(ctx, q, k, v, g, b, c, cu, idx, begin, ends, offsets, capture_recompute, replay_frame):
+        global _KV_REPLAY_SKIP_V_CALLS
+        if replay_frame is not None:
+            out, bank, gc, aqk, inv, inter_v, cached_cap = replay_frame.replay(_V_SKIP_KEY)
+            if cached_cap and inter_v is not None:
+                ctx.save_for_backward(q, k, v, gc, b, c, aqk, inv, cu, idx, ends, *inter_v)
+            else:
+                ctx.save_for_backward(q, k, v, gc, b, c, aqk, inv, cu, idx, ends)
+            ctx.capture_recompute = cached_cap
+            ctx.set_materialize_grads(False)
+            _KV_REPLAY_SKIP_V_CALLS += 1
+            return out, bank
+
         from fla.ops.gdn2.chunk import chunk_gdn2_fwd_intra
         from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
         from fla.ops.utils import chunk_local_cumsum
@@ -519,7 +893,7 @@ class _PackedValueC1024(torch.autograd.Function):
             **extra,
         )
         set_reset_gate_vjps_(dg, db, None, cu)
-        return (dq.to(q), dk.to(k), dv.to(v), dg, db.to(b), dc.to(c), *([None] * 6))
+        return (dq.to(q), dk.to(k), dv.to(v), dg, db.to(b), dc.to(c), *([None] * 7))
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +909,7 @@ def _read_anchors_batched(
     scale: float,
     chunk_size: int,
     use_p11_cute: bool,
+    leaf_replay_skip: bool = False,
 ) -> torch.Tensor:
     _, count, heads, width = query.shape
     queries = query.reshape(count, 1, heads, width)
@@ -552,6 +927,7 @@ def _read_anchors_batched(
             absolute_start=chunk_size,
             query_group_size=256,
             use_p11_cute=use_p11_cute,
+            leaf_replay_skip=leaf_replay_skip,
         )
     return output.reshape(1, count, heads, values.shape[-1])
 
@@ -570,6 +946,7 @@ def _read_history_group(
     scale: float,
     branch_norm_eps: float | None,
     use_p11_cute: bool,
+    leaf_replay_skip: bool = False,
 ) -> list[torch.Tensor]:
     from loglinear.safin2.grouped_history import _tail
 
@@ -605,6 +982,7 @@ def _read_history_group(
             absolute_start=chunk_size,
             query_group_size=q_group,
             use_p11_cute=use_p11_cute,
+            leaf_replay_skip=leaf_replay_skip,
         )
         if branch_norm_eps is not None:
             history = F.rms_norm(history.float(), (history.shape[-1],), eps=branch_norm_eps) * history_mass
@@ -630,9 +1008,12 @@ def packed_c1024_formal_tayra_read(
     branch_norm_eps: float | None = None,
     history_content_query: torch.Tensor | None = None,
     use_p11_cute: bool = False,
-    capture_recompute: bool = True,
+    capture_recompute: bool | None = None,
+    kv_replay_skip: bool = False,
+    leaf_replay_skip: bool = False,
+    kv_replay_capture_intermediates: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Packed C=1024 formal Tayra read with optional PR #8 P1-1 CuTe (U245/U240)."""
+    """Packed C=1024 formal Tayra read with optional P1-1 CuTe (U245/U240) and K/V + Leaf replay-skip."""
     global _PACKED_C1024_CALLS
     from loglinear.raven_hils.landmark import landmark_state_pool
     from loglinear.safin2.formal_tayra import _with_unused_query_gradients
@@ -670,10 +1051,18 @@ def packed_c1024_formal_tayra_read(
     wp, gkp, gvp, bkp, bvp = (padded(x, m) for x in (w, gk, gv, bk, bv))
     bkp, bvp, ckp, cvp = (x.to(qp.dtype).contiguous() for x in (bkp, bvp, ckp, cvp))
 
-    # Only capture replay intermediates during grad-enabled passes (e.g. checkpoint replay),
-    # never during no-grad outer forward passes. Can be disabled via env for low recompute_ratio.
-    env_cap = os.environ.get("XTUNER_SAFIN2_PACKED_CAPTURE_RECOMPUTE", "1") != "0"
-    do_capture = bool(capture_recompute and env_cap and torch.is_grad_enabled())
+    # Per-layer capture_recompute resolution:
+    # - Env "0"/"1" overrides explicitly;
+    # - Default ("auto") uses per-layer flag (True on checkpointed layers, False on non-recomputed layers)
+    #   or falls back to is_checkpoint_replay() when capture_recompute is None.
+    env_cap_raw = os.environ.get("XTUNER_SAFIN2_PACKED_CAPTURE_RECOMPUTE", "auto").strip().lower()
+    if env_cap_raw == "0":
+        do_capture = False
+    elif env_cap_raw == "1":
+        do_capture = bool(torch.is_grad_enabled())
+    else:
+        cap_flag = is_checkpoint_replay() if capture_recompute is None else capture_recompute
+        do_capture = bool(cap_flag and torch.is_grad_enabled())
     dhu_backend = os.environ.get("XTUNER_SAFIN2_PACKED_DHU_BACKEND", "original")
 
     cu = meta.cu_seqlens
@@ -681,37 +1070,77 @@ def packed_c1024_formal_tayra_read(
     begin = meta.archive_begin_indices
     ends = meta.external_end_map
 
-    logits, sk = _PackedKeyC1024.apply(
-        qp,
-        kp,
-        wp,
-        gkp,
-        bkp,
-        ckp,
-        cu,
-        idx,
-        begin,
-        ends,
-        meta.terminal_positions,
-        meta.terminal_docs,
-        do_capture,
-        dhu_backend,
-    )
-    read = F.silu(logits.float()).to(vp.dtype).contiguous()
-    text_raw, sv = _PackedValueC1024.apply(
-        read,
-        wp.to(vp.dtype).contiguous(),
-        vp,
-        gvp,
-        bvp,
-        cvp,
-        cu,
-        idx,
-        begin,
-        ends,
-        meta.chunk_offsets,
-        do_capture,
-    )
+    kv_ckpt = _CURRENT_ACTIVATION_CHECKPOINT.get() if kv_replay_skip else None
+    if kv_ckpt is not None and not kv_ckpt[1] and not torch.is_grad_enabled():
+        kv_frame = kv_ckpt[0]
+        logits, sk = _packed_key_primal_capture(
+            qp,
+            kp,
+            wp,
+            gkp,
+            bkp,
+            ckp,
+            cu,
+            idx,
+            begin,
+            ends,
+            meta.terminal_positions,
+            meta.terminal_docs,
+            kv_replay_capture_intermediates,
+            dhu_backend,
+            kv_frame,
+        )
+        read = F.silu(logits.float()).to(vp.dtype).contiguous()
+        text_raw, sv = _packed_value_primal_capture(
+            read,
+            wp.to(vp.dtype).contiguous(),
+            vp,
+            gvp,
+            bvp,
+            cvp,
+            cu,
+            idx,
+            begin,
+            ends,
+            meta.chunk_offsets,
+            kv_replay_capture_intermediates,
+            kv_frame,
+        )
+    else:
+        kv_replay_frame = kv_ckpt[0] if (kv_ckpt is not None and kv_ckpt[1] and torch.is_grad_enabled()) else None
+        logits, sk = _PackedKeyC1024.apply(
+            qp,
+            kp,
+            wp,
+            gkp,
+            bkp,
+            ckp,
+            cu,
+            idx,
+            begin,
+            ends,
+            meta.terminal_positions,
+            meta.terminal_docs,
+            do_capture,
+            dhu_backend,
+            kv_replay_frame,
+        )
+        read = F.silu(logits.float()).to(vp.dtype).contiguous()
+        text_raw, sv = _PackedValueC1024.apply(
+            read,
+            wp.to(vp.dtype).contiguous(),
+            vp,
+            gvp,
+            bvp,
+            cvp,
+            cu,
+            idx,
+            begin,
+            ends,
+            meta.chunk_offsets,
+            do_capture,
+            kv_replay_frame,
+        )
     base_lse = (
         torch.logsumexp((logits[..., :m].float() * read_scale).to(qp.dtype).float(), dim=-1)
         if any_visible
@@ -729,6 +1158,7 @@ def packed_c1024_formal_tayra_read(
         scale=read_scale,
         chunk_size=chunk_size,
         use_p11_cute=use_p11_cute,
+        leaf_replay_skip=leaf_replay_skip,
     )
 
     _PACKED_C1024_CALLS += 1
@@ -777,6 +1207,7 @@ def packed_c1024_formal_tayra_read(
             scale=read_scale,
             branch_norm_eps=branch_norm_eps,
             use_p11_cute=use_p11_cute,
+            leaf_replay_skip=leaf_replay_skip,
         )
         for j, m_doc in zip(members, mixed):
             out_docs[j] = m_doc
