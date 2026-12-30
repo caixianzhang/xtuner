@@ -60,6 +60,9 @@ class Safin2OptConfig(BaseModel):
     compile_mixer: bool = False
     loglinear_fast: bool = False
     packed_c1024: bool = False
+    kv_replay_skip: bool = False
+    leaf_replay_skip: bool = False
+    kv_replay_capture_intermediates: bool = True
     bench16_workspace: str = (
         "/mnt/shared-storage-user/llmit1/user/zhangcaixian/my_xtunner-v1/"
         "experiments/safin2_35b_a3b/bench16_workspace"

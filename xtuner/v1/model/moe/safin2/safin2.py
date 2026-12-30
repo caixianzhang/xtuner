@@ -77,12 +77,24 @@ class Safin2MoE(MoE):
             self.norm = nn.Identity()  # type: ignore[assignment]
         else:
             self.hyper_connection_mixer = None
-        if config.safin2_opt.packed_c1024 or config.safin2_opt.p11_cute:
-            for layer in self.layers.values():
+        if (
+            config.safin2_opt.packed_c1024
+            or config.safin2_opt.p11_cute
+            or config.safin2_opt.kv_replay_skip
+            or config.safin2_opt.leaf_replay_skip
+        ):
+            n_layers = len(self.layers)
+            rl = config.safin2_opt.replay_layers
+            kv_start = max(0, n_layers - rl) if rl > 0 else 0
+            for layer_idx_str, layer in self.layers.items():
+                layer_idx = int(layer_idx_str)
                 attn = getattr(layer, "self_attn", None)
                 if attn is not None:
                     attn._packed_c1024 = config.safin2_opt.packed_c1024
                     attn._p11_cute = config.safin2_opt.p11_cute
+                    attn._leaf_replay_skip = config.safin2_opt.leaf_replay_skip
+                    attn._kv_replay_capture_intermediates = config.safin2_opt.kv_replay_capture_intermediates
+                    attn._kv_replay_skip = config.safin2_opt.kv_replay_skip and (layer_idx >= kv_start)
         if config.safin2_opt.loglinear_fast or config.safin2_opt.p01_cute or config.safin2_opt.p11_cute:
             install_loglinear_opt(config.safin2_opt)
 
@@ -247,6 +259,19 @@ class Safin2MoE(MoE):
         offload_policy = CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
 
+        recompute_layer_ids = [
+            int(idx_str)
+            for idx_str in self.layers
+            if self._should_recompute(layer_idx=int(idx_str), mtp_idx=None)
+        ]
+        recompute_set = set(recompute_layer_ids)
+        rl = self.config.safin2_opt.replay_layers
+        kv_skip_set = (
+            set(recompute_layer_ids[-rl:] if rl > 0 else recompute_layer_ids)
+            if self.config.safin2_opt.kv_replay_skip
+            else set()
+        )
+
         for layer_idx_str, layer in tqdm(self.layers.items(), desc="[Safin2 FSDP Sharding]"):
             layer_idx = int(layer_idx_str)
             reshard = (
@@ -266,7 +291,14 @@ class Safin2MoE(MoE):
                 module=layer.experts,
             )
 
-            if self._should_recompute(layer_idx=layer_idx, mtp_idx=None):
+            should_recompute = layer_idx in recompute_set
+            attn = getattr(layer, "self_attn", None)
+            if attn is not None:
+                attn._capture_recompute = should_recompute
+                attn._kv_replay_skip = layer_idx in kv_skip_set
+                attn._leaf_replay_skip = should_recompute and self.config.safin2_opt.leaf_replay_skip
+
+            if should_recompute:
                 layer = apply_activation_checkpointing(
                     layer,
                     preserve_rng_state=checkpoint_preserve_rng_state,
