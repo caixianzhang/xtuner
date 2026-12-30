@@ -28,6 +28,7 @@ from .moe.glm53 import Glm53TextMoEConfig
 from .moe.gpt_oss import GptOss21BA3P6Config, GptOss117BA5P8Config, GptOssConfig
 from .moe.moe import BalancingLossConfig, MoE, MoEConfig, MoEModelOutputs, ZLossConfig
 from .moe.qwen3 import Qwen3MoE30BA3Config, Qwen3MoEConfig, Qwen3MoEFoPEConfig
+from .moe.safin2 import Safin2_35B_A3BConfig, Safin2MoEConfig
 
 
 model_mapping = {
@@ -43,6 +44,7 @@ model_mapping = {
     "internvl-3.5-30b-a3b-hf": InternVL3P5MoE30BA3Config(),
     "qwen3.5-vl-4b": Qwen3_5_VLDense4BConfig(),
     "glm-5.2": Glm52MoEConfig(),
+    "safin2-35b-a3b": Safin2_35B_A3BConfig(),
 }
 
 
@@ -118,5 +120,7 @@ __all__ = [
     "DEFAULT_FLOAT8_CFG",
     "XTunerBaseModelConfig",
     "Qwen3_5_VLMoE35BA3Config",
+    "Safin2MoEConfig",
+    "Safin2_35B_A3BConfig",
     "Qwen3_5_VLDense4BConfig",
 ]
