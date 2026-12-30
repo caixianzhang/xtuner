@@ -23,6 +23,8 @@ import torch
 import torch.nn.functional as F
 import triton
 
+from xtuner.v1.model.utils.checkpointing import is_checkpoint_replay
+
 _PACKED_C1024_CALLS = 0
 _P11_U245_CALLS = 0
 _P11_U240_CALLS = 0
@@ -670,11 +672,18 @@ def packed_c1024_formal_tayra_read(
     wp, gkp, gvp, bkp, bvp = (padded(x, m) for x in (w, gk, gv, bk, bv))
     bkp, bvp, ckp, cvp = (x.to(qp.dtype).contiguous() for x in (bkp, bvp, ckp, cvp))
 
-    # Only capture replay intermediates during grad-enabled passes (e.g. checkpoint replay),
-    # never during no-grad outer forward passes. Can be disabled via env for low recompute_ratio.
-    env_cap = os.environ.get("XTUNER_SAFIN2_PACKED_CAPTURE_RECOMPUTE", "1") != "0"
-    do_capture = bool(capture_recompute and env_cap and torch.is_grad_enabled())
-    dhu_backend = os.environ.get("XTUNER_SAFIN2_PACKED_DHU_BACKEND", "original")
+    # Only capture replay intermediates during checkpoint replay (immediately consumed by
+    # the same layer's backward with zero cross-layer residency). Non-recomputed layers skip
+    # capture in auto mode to avoid accumulating multi-GiB intermediates across layers.
+    env_cap = os.environ.get("XTUNER_SAFIN2_PACKED_CAPTURE_RECOMPUTE", "auto").strip().lower()
+    if env_cap == "auto":
+        do_capture = bool(capture_recompute and torch.is_grad_enabled() and is_checkpoint_replay())
+    else:
+        do_capture = bool(capture_recompute and env_cap != "0" and torch.is_grad_enabled())
+    from .opt_bridge import is_p01_cute_installed
+
+    default_dhu = "prepared64" if is_p01_cute_installed() else "original"
+    dhu_backend = os.environ.get("XTUNER_SAFIN2_PACKED_DHU_BACKEND", default_dhu)
 
     cu = meta.cu_seqlens
     idx = meta.chunk_indices

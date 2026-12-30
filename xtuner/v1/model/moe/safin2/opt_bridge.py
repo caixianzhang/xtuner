@@ -48,9 +48,11 @@ def _restore_env(saved: dict[str, str | None]) -> None:
 
 _ORIG_FUSED_SNAPSHOTS = None
 _ORIG_DHU_JOINT = None
+_ORIG_DHU_PACKED = None
 _ORIG_STAGED_READ = None
 _LOGLINEAR_FAST_CALLS = 0
 _P01_CUTE_CALLS = 0
+_P01_CUTE_INSTALLED = False
 
 
 def install_loglinear_opt(opt_cfg: Safin2OptConfig | None) -> bool:
@@ -64,7 +66,7 @@ def install_loglinear_opt(opt_cfg: Safin2OptConfig | None) -> bool:
       to dispatch qualified BF16 ``M=256, D in (128, 256)`` reverse scans to XTuner's
       head-generalized PR #8 P0-1 CuTe kernel (``ops_cute.p0_1_k_scan.candidate_k_reverse_scan``).
     """
-    global _ORIG_FUSED_SNAPSHOTS, _ORIG_DHU_JOINT, _ORIG_STAGED_READ
+    global _ORIG_FUSED_SNAPSHOTS, _ORIG_DHU_JOINT, _ORIG_DHU_PACKED, _ORIG_STAGED_READ, _P01_CUTE_INSTALLED
     if opt_cfg is None or not (opt_cfg.loglinear_fast or opt_cfg.p01_cute or opt_cfg.p11_cute):
         return False
 
@@ -183,6 +185,111 @@ def install_loglinear_opt(opt_cfg: Safin2OptConfig | None) -> bool:
 
         dhu_joint_mod.chunk_oja_bwd_dhu_joint = _p01_cute_dhu_joint
 
+        import loglinear.gsa2.dhu_packed as dhu_packed_mod
+
+        if _ORIG_DHU_PACKED is None:
+            _ORIG_DHU_PACKED = dhu_packed_mod.chunk_oja_bwd_dhu_packed
+        orig_dhu_packed = _ORIG_DHU_PACKED
+
+        def _p01_cute_dhu_packed(
+            q,
+            vg,
+            w,
+            do,
+            dk,
+            gv=None,
+            h0=None,
+            dht=None,
+            scale=None,
+            cu_seqlens=None,
+            chunk_indices=None,
+            chunk_size=64,
+            states_in_fp32=False,
+            dh_external=None,
+            dh_external_indices=None,
+            *,
+            precision="legacy",
+        ):
+            # Single-document packed path (cu_seqlens == [0, T], T % 64 == 0):
+            # dispatch directly to P0-1 CuTe reverse scan.
+            if (
+                precision == "legacy"
+                and not states_in_fp32
+                and cu_seqlens is not None
+                and cu_seqlens.ndim == 1
+                and cu_seqlens.numel() == 2
+                and chunk_size == 64
+                and h0 is None
+                and q.ndim == 4
+                and q.shape[0] == 1
+                and q.dtype == torch.bfloat16
+                and q.is_cuda
+                and q.shape[1] % 64 == 0
+                and q.shape[-1] in (128, 256)
+                and vg.shape[-1] == 256
+                and (dh_external is None or dh_external_indices is not None)
+            ):
+                return _p01_cute_dhu_joint(
+                    q,
+                    vg,
+                    w,
+                    do,
+                    dk,
+                    gv=gv,
+                    h0=None,
+                    dht=dht,
+                    scale=scale,
+                    cu_seqlens=None,
+                    chunk_indices=None,
+                    chunk_size=chunk_size,
+                    states_in_fp32=False,
+                    dh_external=dh_external,
+                    dh_external_indices=dh_external_indices,
+                    precision="legacy",
+                    prepared=True,
+                )
+            if os.environ.get("XTUNER_SAFIN2_PACKED_VARLEN_DHU", "original") == "original":
+                from loglinear.gsa2._upstream.gated_oja_rule2.chunk_bwd import chunk_oja_bwd_dhu
+
+                return chunk_oja_bwd_dhu(
+                    q=q,
+                    vg=vg,
+                    w=w,
+                    do=do,
+                    dk=dk,
+                    gv=gv,
+                    h0=h0,
+                    dht=dht,
+                    scale=scale,
+                    cu_seqlens=cu_seqlens,
+                    chunk_indices=chunk_indices,
+                    chunk_size=chunk_size,
+                    states_in_fp32=states_in_fp32,
+                    dh_external=dh_external,
+                    dh_external_indices=dh_external_indices,
+                )
+            return orig_dhu_packed(
+                q,
+                vg,
+                w,
+                do,
+                dk,
+                gv=gv,
+                h0=h0,
+                dht=dht,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_size=chunk_size,
+                states_in_fp32=states_in_fp32,
+                dh_external=dh_external,
+                dh_external_indices=dh_external_indices,
+                precision=precision,
+            )
+
+        dhu_packed_mod.chunk_oja_bwd_dhu_packed = _p01_cute_dhu_packed
+        _P01_CUTE_INSTALLED = True
+
     if opt_cfg.p11_cute and not opt_cfg.packed_c1024:
         import loglinear.gsa2_tayra.staged_reader_dynamic as srd_mod
         from .packed_c1024 import staged_history_read_p11
@@ -238,6 +345,10 @@ def get_loglinear_fast_calls() -> int:
 
 def get_p01_cute_calls() -> int:
     return _P01_CUTE_CALLS
+
+
+def is_p01_cute_installed() -> bool:
+    return _P01_CUTE_INSTALLED
 
 
 def get_packed_c1024_calls() -> int:

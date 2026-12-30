@@ -1,3 +1,5 @@
+import os
+
 from .group_gemm import triton_group_gemm
 
 
@@ -16,4 +18,8 @@ try:
     from .permute_unpermute import cuda_token_permute, cuda_token_unpermute
 except ImportError:
     from .permute_unpermute import cuda_token_permute_torch as cuda_token_permute
-    from .permute_unpermute import cuda_token_unpermute_torch as cuda_token_unpermute
+
+    if os.environ.get("XTUNER_TRITON_UNPERMUTE", "1") != "0":
+        from .triton_unpermute import triton_token_unpermute as cuda_token_unpermute
+    else:
+        from .permute_unpermute import cuda_token_unpermute_torch as cuda_token_unpermute
